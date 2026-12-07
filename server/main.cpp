@@ -53,6 +53,7 @@ struct Options {
     std::string   web_root;
     bool          sim = true;
     double        sim_rate = 40.0;  // simulated orders per second
+    bool          busy_poll = false;  // never sleep in poll(): lower latency, one core at 100%
     lob::Price    min_price = 1;
     lob::Price    max_price = 200'000;
     lob::Price    start_price = 10'000;  // 100.00
@@ -169,7 +170,7 @@ public:
                     opt_.web_root.c_str());
         std::printf("tick clock: %.3f ns/tick; simulator: %s", tsc_.ns_per_tick(), opt_.sim ? "on" : "off");
         if (opt_.sim) std::printf(" (%.0f orders/s)", opt_.sim_rate);
-        std::printf("\npress Ctrl+C to stop\n");
+        std::printf("; polling: %s\npress Ctrl+C to stop\n", opt_.busy_poll ? "busy (uses a full CPU core)" : "blocking");
         std::fflush(stdout);
 
         if (opt_.sim) sim_.seed_book();
@@ -188,7 +189,10 @@ public:
                 fds.push_back(net::pollfd_t{c->fd, ev, 0});
             }
             const std::size_t polled = conns_.size();
-            const int rc = net::poll_fds(fds.data(), fds.size(), opt_.sim ? 5 : 50);
+            // Blocking: the OS wakes us when data arrives, which costs a scheduler wake-up
+            // per idle round trip. Busy: a zero timeout keeps this thread running instead.
+            const int timeout_ms = opt_.busy_poll ? 0 : opt_.sim ? 5 : 50;
+            const int rc = net::poll_fds(fds.data(), fds.size(), timeout_ms);
             if (rc < 0 && !net::would_block()) {
                 std::fprintf(stderr, "poll failed: %d\n", net::last_error());
                 break;
@@ -651,7 +655,8 @@ void usage() {
         "  --port <n>         port (default 8080)\n"
         "  --web <dir>        directory holding the web UI (default: auto-detect ./web)\n"
         "  --no-sim           disable the built-in market simulator\n"
-        "  --sim-rate <n>     simulated orders per second (default 40)\n");
+        "  --sim-rate <n>     simulated orders per second (default 40)\n"
+        "  --busy-poll        never sleep while waiting for orders: lower latency, uses a full CPU core\n");
 }
 
 std::string find_web_root(const char* argv0) {
@@ -684,6 +689,7 @@ int main(int argc, char** argv) {
         else if (a == "--port") opt.port = static_cast<std::uint16_t>(std::stoi(next()));
         else if (a == "--web") opt.web_root = next();
         else if (a == "--no-sim") opt.sim = false;
+        else if (a == "--busy-poll") opt.busy_poll = true;
         else if (a == "--sim-rate") opt.sim_rate = std::max(0.0, std::stod(next()));
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }

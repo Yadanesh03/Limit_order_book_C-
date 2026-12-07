@@ -19,9 +19,11 @@ are all in this repo.
 ## Quick start (Windows, MSVC)
 
 ```bat
-build.bat            :: builds build\lob_server.exe, lob_tests.exe, lob_bench.exe
+build.bat            :: builds the server, tests and benchmarks into build\
 build.bat test       :: unit + property tests
-build.bat bench      :: throughput / latency benchmark
+build.bat bench      :: engine vs simpler order book designs
+build.bat codec      :: binary protocol vs JSON (server and browser side)
+build.bat rtt        :: order round trip over TCP, blocking vs busy polling
 build\lob_server.exe :: then open http://localhost:8080
 node tests\e2e_ws.mjs   :: end-to-end WebSocket test (Node 22+; starts its own server)
 ```
@@ -36,7 +38,8 @@ ctest --test-dir build --output-on-failure
 ./build/lob_server
 ```
 
-Server options: `--port 8080`, `--host 127.0.0.1`, `--web <dir>`, `--no-sim`, `--sim-rate 40`.
+Server options: `--port 8080`, `--host 127.0.0.1`, `--web <dir>`, `--no-sim`, `--sim-rate 40`,
+`--busy-poll` (lower latency, uses a full CPU core; see [Results](#round-trip-latency-and-busy-polling)).
 It binds to localhost by default.
 
 ## The engine (`include/lob/`)
@@ -83,8 +86,8 @@ Each WebSocket binary frame carries one or more back-to-back messages:
 | S→C | `0x22` SNAPSHOT | 16 + 24·n B | full depth of one side, sent on connect |
 | S→C | `0x23` STATS | 56 B | engine latency p50/p99, throughput, counters (1 Hz) |
 
-A JSON order message would be ~120 bytes. Here it is 32 bytes and decodes with a few
-`DataView` reads. The server collects all output for a client during one loop iteration
+The same order as JSON averages 94 bytes; here it is 32, and the server decodes it 5–40x
+faster ([measured below](#binary-protocol-vs-json)). The server collects all output for a client during one loop iteration
 into **one frame**, so a 10,000-order burst from the UI is one frame in and a few frames out.
 
 ## Server (`server/`)
@@ -100,27 +103,74 @@ into **one frame**, so a 10,000-order burst from the UI is one frame in and a fe
   posts and cancels quotes and sometimes crosses the spread. It goes through the same
   gateway as browser clients, so user orders really move the market.
 
-## Results (this machine: MSVC 19.44, `/O2 /GL`, Windows 11)
+## Results
 
-`build.bat bench`: a 5M-op stream (59% new, 36% cancel, 6% replace) with ~25k resting
-orders. Cancels and replaces target live orders.
+Measured on a dual-core laptop (Intel i3-10110U, Windows 11, MSVC 19.44 `/O2 /GL`) with no
+core pinning or other tuning. Expect absolute numbers to move by 20–30% between runs on a
+machine like this; the ratios are steadier because competing designs take turns.
 
-```
-[engine] throughput          8.95 M ops/s   (111.8 ns/op avg)
-[engine] heap allocs            0   (pool growths 0)
-[engine] latency (ns)    p50 31   p90 106   p99 255   p99.9 550
-[naive reference book: std::map + std::list, linear cancel]  0.77 M ops/s  (engine 11.6x)
-[cross-check] trades over prefix: engine 179554, reference 179554  (match)
-```
+### Engine vs simpler designs
 
-The baseline is the deliberately simple test oracle, not a tuned `std::map` book.
-The max latency (not shown) is dominated by OS scheduling noise.
+`build.bat bench`: 2M operations (58% new, 36% cancel, 6% replace) against a book of up to
+~25k resting orders. Every design replays the same orders, and the benchmark fails unless
+all of them produce identical trades.
 
-In the live server, the UI's "Engine p50/p99" reads around 1–2 µs when idle at 40 orders/s,
-because every command starts with cold caches after the loop sleeps in `poll()`. Under the
-10,000-order load test it falls to **~60 ns p50**. The browser load test acknowledged
-10,000 orders, sent in one 320 KB frame, in ~250 ms round trip, mostly browser-side
-processing.
+| Design | M ops/s | p50 | p99 | Heap allocs/op | Engine is |
+|---|---|---|---|---|---|
+| **This engine** | **17.4** | **28 ns** | **200 ns** | **0** | |
+| `std::map` levels, pooled intrusive orders | 6.9 | 125 ns | 473 ns | 0.5 | **2.4x** faster |
+| `std::map` of `std::list`, iterator index | 4.6 | 201 ns | 668 ns | 1.0 | **3.6x** |
+| `std::map` of `std::list`, cancel scans the level | 0.83 | 316 ns | 7.8 µs | 1.0 | 21x |
+| Unsorted vector, scans everything (first 200k ops) | 0.12 | 6.0 µs | 40 µs | 0 | ~180x |
+
+- The first two baselines are the meaningful ones; the last two show what poor cancel and
+  best-price handling cost. The baselines skip the validation, ownership checks and event
+  callbacks that the engine performs.
+- On a **tiny book** (about 6 price levels, under 100 orders) a tree is shallow and
+  everything fits in cache, so the lead shrinks to **1.4x** and **1.9x**.
+- Pre-sizing matters. These figures use `expected_orders = 65,536`, like the server. Sized
+  for 1M orders, the same engine does 9.8 M ops/s, because the larger id index no longer
+  fits in cache.
+
+### Binary protocol vs JSON
+
+`build.bat codec`. "Hand-written" JSON is tailored to these messages and never allocates;
+"generic" builds a tree of values first, like a general-purpose library. No third-party JSON
+library was measured.
+
+| Server (C++) | Binary | JSON, hand-written | JSON, generic |
+|---|---|---|---|
+| Decode a new order | 32 B, 28 ns | 94 B, 136 ns (5x) | 1,159 ns (42x), 8 allocs |
+| Encode a trade | 40 B, 12 ns | 91 B, 120 ns (10x) | 975 ns (81x), 11 allocs |
+| Encode a level update | 32 B, 9.5 ns | 65 B, 77 ns (8x) | 788 ns (83x), 9 allocs |
+
+| Browser (JavaScript, V8) | Binary | `JSON.parse` / `stringify` |
+|---|---|---|
+| Decode trades, 1 / 100 per frame | 214 / 118 ns | 910 / 535 ns (4.2x / 4.5x) |
+| Decode level updates, 1 / 100 per frame | 168 / 61 ns | 588 / 406 ns (3.5x / 6.7x) |
+| Encode one order | 530 ns | 452 ns (0.9x) |
+
+Binary does **not** speed up encoding a single order in the browser, most likely because
+allocating an `ArrayBuffer` and converting to `BigInt` costs as much as V8's native `JSON.stringify`. That
+happens once per click; decoding market data happens constantly.
+
+### Round-trip latency and busy polling
+
+`build.bat rtt`: one client sends an order over loopback TCP and waits for the reply, so this
+includes both network stacks, the event loop, decoding, matching and encoding (no browser).
+
+| Server mode | p50 | p99 | p99.9 | CPU when idle |
+|---|---|---|---|---|
+| Blocking (default) | 40 µs | 68–73 µs | 102–125 µs | ~0% |
+| `--busy-poll` | **30 µs** | 58–71 µs | 97–158 µs | one full core |
+
+By default the server sleeps in `poll()` and the OS wakes it when data arrives. With
+`--busy-poll` it never sleeps, which saves about 10 µs per round trip. It does not reliably
+improve the tail here: both modes saw occasional multi-millisecond stalls, as expected on an
+untuned desktop OS with two cores. Matching is only a few percent of the round trip, even with cold caches.
+
+In the UI, "Engine p50/p99" reads around 1–2 µs when idle at 40 orders/s, because each command
+starts with cold caches. Under the 10,000-order load test it falls to ~60 ns p50.
 
 ## Tests
 
@@ -137,7 +187,8 @@ processing.
 - **`tests/e2e_ws.mjs`** (21 checks): starts the real server and covers static serving,
   traversal refusal, the 403 on a foreign Origin, the 101 handshake, maker/taker fills
   across two sessions, NotOwner rejects, amend and cancel, batched frames, market sweeps,
-  FOK kill, cancel-on-disconnect, and the snapshot sent to a late joiner.
+  FOK kill, cancel-on-disconnect, and the snapshot sent to a late joiner. Extra arguments go
+  to the server: `node tests\e2e_ws.mjs build\lob_server.exe --busy-poll`.
 
 ## Layout
 
@@ -149,7 +200,8 @@ server/        main.cpp (event loop, HTTP/WS, fan-out), protocol, websocket, net
 web/           index.html, style.css, app.js (no frameworks)
 tests/         test_main.cpp, test_protocol.cpp, reference_book.hpp, alloc_counter.hpp,
                e2e_ws.mjs
-bench/         bench_main.cpp
+bench/         bench_main.cpp + baselines.hpp (engine), codec_bench.cpp/.mjs + json_codec.hpp
+               (binary vs JSON), rtt_bench.cpp + rtt.mjs (round trip)
 ```
 
 ## Design notes and limits

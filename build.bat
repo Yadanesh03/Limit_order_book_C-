@@ -3,7 +3,9 @@ rem Build with MSVC without needing CMake.
 rem   build.bat            build everything (server, tests, bench)
 rem   build.bat test       build + run the test suite
 rem   build.bat server     build only the server
-rem   build.bat bench      build + run the benchmark
+rem   build.bat bench      build + run the engine benchmark (vs simpler designs)
+rem   build.bat codec      build + run the binary vs JSON benchmark
+rem   build.bat rtt        build + run the round-trip latency benchmark (needs Node)
 setlocal
 cd /d "%~dp0"
 
@@ -35,6 +37,8 @@ if /i "%TARGET%"=="test"   goto :test
 if /i "%TARGET%"=="tests"  goto :test
 if /i "%TARGET%"=="server" goto :server
 if /i "%TARGET%"=="bench"  goto :bench
+if /i "%TARGET%"=="codec"  goto :codec
+if /i "%TARGET%"=="rtt"    goto :rtt
 echo [build] unknown target "%TARGET%"
 exit /b 1
 
@@ -42,7 +46,9 @@ exit /b 1
 call :build_server || exit /b 1
 call :build_tests  || exit /b 1
 call :build_bench  || exit /b 1
-echo [build] done: build\lob_server.exe build\lob_tests.exe build\lob_bench.exe
+call :build_codec  || exit /b 1
+call :build_rtt    || exit /b 1
+echo [build] done: lob_server, lob_tests, lob_bench, lob_codec_bench, lob_rtt_bench in build\
 exit /b 0
 
 :test
@@ -59,6 +65,23 @@ call :build_bench || exit /b 1
 build\lob_bench.exe
 exit /b %errorlevel%
 
+:codec
+call :build_codec || exit /b 1
+build\lob_codec_bench.exe || exit /b 1
+where node >nul 2>nul
+if errorlevel 1 goto :no_node
+node bench\codec_bench.mjs
+exit /b %errorlevel%
+:no_node
+echo [build] Node not found: skipped the browser-side half of the JSON benchmark
+exit /b 0
+
+:rtt
+call :build_server || exit /b 1
+call :build_rtt || exit /b 1
+node bench\rtt.mjs
+exit /b %errorlevel%
+
 :build_server
 echo [build] lob_server
 cl %CXXFLAGS% server\main.cpp /Febuild\lob_server.exe %LDFLAGS% ws2_32.lib
@@ -72,4 +95,14 @@ exit /b %errorlevel%
 :build_bench
 echo [build] lob_bench
 cl %CXXFLAGS% /Itests bench\bench_main.cpp /Febuild\lob_bench.exe %LDFLAGS%
+exit /b %errorlevel%
+
+:build_codec
+echo [build] lob_codec_bench
+cl %CXXFLAGS% /Itests bench\codec_bench.cpp /Febuild\lob_codec_bench.exe %LDFLAGS%
+exit /b %errorlevel%
+
+:build_rtt
+echo [build] lob_rtt_bench
+cl %CXXFLAGS% bench\rtt_bench.cpp /Febuild\lob_rtt_bench.exe %LDFLAGS% ws2_32.lib
 exit /b %errorlevel%

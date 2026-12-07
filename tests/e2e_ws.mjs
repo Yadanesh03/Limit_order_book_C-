@@ -2,7 +2,7 @@
 // binary protocol, and checks matching, ownership, cancel/replace, market data
 // fan-out, cancel-on-disconnect, static serving and the Origin check.
 //
-//   node tests/e2e_ws.mjs [path/to/lob_server(.exe)]
+//   node tests/e2e_ws.mjs [path/to/lob_server(.exe)] [extra server options, e.g. --busy-poll]
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const exe = process.argv[2] ?? path.join(root, 'build', process.platform === 'win32' ? 'lob_server.exe' : 'lob_server');
 if (!existsSync(exe)) { console.error(`server binary not found: ${exe}`); process.exit(2); }
+const extraArgs = process.argv.slice(3);
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const HOST = `127.0.0.1:${PORT}`;
 
@@ -126,7 +127,7 @@ function rawHttp(request) {
 }
 
 // -------------------------------------------------------------------- run
-const server = spawn(exe, ['--port', String(PORT), '--no-sim', '--web', path.join(root, 'web')], { stdio: ['ignore', 'pipe', 'inherit'] });
+const server = spawn(exe, ['--port', String(PORT), '--no-sim', '--web', path.join(root, 'web'), ...extraArgs], { stdio: ['ignore', 'pipe', 'inherit'] });
 let serverOut = '';
 server.stdout.on('data', (d) => { serverOut += d; });
 await new Promise((res, rej) => {
