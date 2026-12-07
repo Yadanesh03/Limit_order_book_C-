@@ -49,6 +49,7 @@ class Client {
     this.waiters = this.waiters.filter((w) => {
       const i = this.msgs.findIndex(w.pred);
       if (i < 0) return true;
+      clearTimeout(w.timer);
       w.res(this.msgs.splice(i, 1)[0]);
       return false;
     });
@@ -57,9 +58,9 @@ class Client {
   next(type, pred = () => true, ms = 3000) {
     return new Promise((res, rej) => {
       const w = { pred: (m) => m.type === type && pred(m), res };
+      w.timer = setTimeout(() => rej(new Error(`${this.name}: timed out waiting for 0x${type.toString(16)}`)), ms);
       this.waiters.push(w);
       this.#wake();
-      setTimeout(() => rej(new Error(`${this.name}: timed out waiting for 0x${type.toString(16)}`)), ms);
     });
   }
   drain() { this.msgs = []; }
@@ -118,9 +119,9 @@ function rawHttp(request) {
     const s = net.connect(PORT, '127.0.0.1', () => s.write(request));
     let data = '';
     s.on('data', (d) => { data += d.toString('latin1'); });
-    s.on('end', () => res(data));
-    s.on('error', rej);
-    setTimeout(() => { s.destroy(); res(data); }, 1500);
+    const timer = setTimeout(() => { s.destroy(); res(data); }, 1500);
+    s.on('end', () => { clearTimeout(timer); res(data); });
+    s.on('error', (e) => { clearTimeout(timer); rej(e); });
   });
 }
 
@@ -221,8 +222,14 @@ try {
   failures++;
   console.log(`  ERROR: ${e.message}`);
 } finally {
-  server.kill();
+  if (server.exitCode === null && server.signalCode === null) {
+    const gone = new Promise((res) => server.once('exit', res));
+    server.kill();
+    await gone;
+  }
 }
 
 console.log(`\n${checks - failures}/${checks} e2e checks passed`);
-process.exit(failures ? 1 : 0);
+// Let Node exit by itself once its handles have closed: calling process.exit()
+// here intermittently aborts on Windows (libuv UV_HANDLE_CLOSING assertion).
+process.exitCode = failures ? 1 : 0;

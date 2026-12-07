@@ -128,10 +128,21 @@
         break;
       }
       case T.TRADE: {
-        S.trades.push({
+        const t = {
           side: dv.getUint8(o + 4), id: u64(dv, o + 8), price: i64(dv, o + 16),
           qty: dv.getUint32(o + 24, true), ts: Number(dv.getBigUint64(o + 32, true) / 1000000n),
-        });
+        };
+        // On connect the server replays its recent trades, so after a reconnect
+        // some are already here. Ids only increase within one server run: an
+        // old id is a replay, unless it is newer in time, which means the
+        // server restarted (ids begin at 1 again) and the old tape is obsolete.
+        const last = S.trades[S.trades.length - 1];
+        if (last && t.id <= last.id) {
+          if (t.ts <= last.ts) break;
+          S.trades.length = 0;
+          lastTapeId = 0;
+        }
+        S.trades.push(t);
         if (S.trades.length > MAX_TRADES) S.trades.splice(0, S.trades.length - MAX_TRADES);
         S.dirty.tape = S.dirty.chart = S.dirty.kpi = true;
         break;
