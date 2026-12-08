@@ -73,6 +73,7 @@
           </div>
         </label>
         <button type="submit" id="submit" class="submit buy">Buy</button>
+        <p class="order-status" id="order-status" data-kind="idle" role="status">Your order's result appears here.</p>
         <p class="hint">Click any ladder row to use its price. <kbd>Enter</kbd> submits.</p>
       </form>
 
@@ -118,9 +119,11 @@
       </div>
       <div class="panel-head tight">
         <h2>Trades</h2>
-        <span class="muted">time · price · size · aggressor</span>
       </div>
-      <div class="tape" id="tape"></div>
+      <div class="tape">
+        <div class="trow tape-head"><span>Time</span><span>Price</span><span>Size</span><span><span class="side-col" title="Who started the trade: the incoming buyer or seller">Aggressor</span></span></div>
+        <div id="tape"></div>
+      </div>
     </section>
 
     <!-- My orders -->

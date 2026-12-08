@@ -13,7 +13,7 @@
   const CANCEL_REASONS = ['cancelled', 'IOC remainder cancelled', 'FOK killed (not fully fillable)', 'cancelled on disconnect'];
   const TIF = ['GTC', 'IOC', 'FOK'];
   const SIDE = ['BUY', 'SELL'];
-  const LADDER_DEPTH = 14;
+  const LADDER_MAX = 14, LADDER_MIN = 6;  // price levels shown per side, depending on window height
   const CHART_WINDOW_MS = 120_000;
   const MAX_TRADES = 1000;
 
@@ -27,7 +27,7 @@
     burst: null,
     nextTag: 1, rtt: null, stats: null, side: 0, retry: 0,
     feed: { msgs: 0, bytes: 0, rateMsgs: 0, rateBytes: 0 },
-    changed: new Set(),                         // "side:price" levels changed since last paint
+    last: null,                                 // the order most recently sent from the form
     dirty: { ladder: true, tape: true, chart: true, orders: true, kpi: true },
   };
 
@@ -68,6 +68,8 @@
 
   function resetSession() {
     // The server cancels a session's orders when it disconnects.
+    if (S.last && (S.last.state === 'sent' || S.last.state === 'open')) setStatus('warn', 'Connection lost. The server cancels open orders when that happens.');
+    S.last = null;
     S.orders.clear(); S.pending.clear(); S.quiet.clear(); S.burst = null;
     S.bids.clear(); S.asks.clear();
     markAll();
@@ -123,7 +125,6 @@
         const count = dv.getUint32(o + 24, true);
         const book = side === 0 ? S.bids : S.asks;
         if (count === 0) book.delete(price); else book.set(price, { qty, count });
-        S.changed.add(`${side}:${price}`);
         S.dirty.ladder = S.dirty.kpi = true;
         break;
       }
@@ -140,7 +141,6 @@
         if (last && t.id <= last.id) {
           if (t.ts <= last.ts) break;
           S.trades.length = 0;
-          lastTapeId = 0;
         }
         S.trades.push(t);
         if (S.trades.length > MAX_TRADES) S.trades.splice(0, S.trades.length - MAX_TRADES);
@@ -165,6 +165,7 @@
         if (inBurst(tag)) { S.quiet.add(ord.id); burstAck(); break; }
         trackRtt(tag);
         S.orders.set(ord.id, ord);
+        if (S.last && S.last.tag === tag) { S.last.id = ord.id; S.last.state = 'open'; showStatus(); }
         S.dirty.orders = S.dirty.ladder = true;
         log('ack', `#${ord.id} accepted: ${SIDE[ord.side]} ${fmtQty(ord.qty)} @ ${ord.type === 1 ? 'MKT' : fmtPx(ord.price)} ${TIF[ord.tif]}`);
         break;
@@ -175,6 +176,7 @@
         const id = u64(dv, o + 16);
         if (inBurst(tag)) { burstAck(); break; }
         trackRtt(tag);
+        if (S.last && tag === S.last.tag && !S.last.id) setStatus('error', `Rejected: ${REJECT_REASONS[reason] ?? `reason ${reason}`}.`);
         log('reject', `${id ? `#${id} ` : ''}rejected: ${REJECT_REASONS[reason] ?? `reason ${reason}`}`);
         break;
       }
@@ -187,6 +189,12 @@
           if (leaves === 0) S.orders.delete(id);
           S.dirty.orders = S.dirty.ladder = true;
         }
+        if (S.last && S.last.id === id) {
+          const l = S.last;
+          l.filled += qty; l.value += qty * price; l.open = leaves;
+          if (leaves === 0) l.state = 'filled';
+          showStatus();
+        }
         if (S.quiet.has(id)) { if (leaves === 0) S.quiet.delete(id); break; }
         log('fill', `#${id} ${SIDE[side]} ${fmtQty(qty)} @ ${fmtPx(price)} (${liq ? 'taker' : 'maker'})${leaves ? `, ${fmtQty(leaves)} open` : ', complete'}`);
         break;
@@ -195,6 +203,7 @@
         const reason = dv.getUint8(o + 4), id = u64(dv, o + 8), qty = dv.getUint32(o + 16, true);
         if (S.orders.delete(id)) S.dirty.orders = S.dirty.ladder = true;
         if (S.quiet.delete(id)) break;
+        if (S.last && S.last.id === id) { S.last.state = 'cancelled'; S.last.reason = reason; showStatus(); }
         log('cancel', `#${id} ${CANCEL_REASONS[reason] ?? 'cancelled'} (${fmtQty(qty)})`);
         break;
       }
@@ -202,6 +211,7 @@
         const id = u64(dv, o + 8), price = i64(dv, o + 16), qty = dv.getUint32(o + 24, true);
         const ord = S.orders.get(id);
         if (ord) { ord.price = price; ord.qty = qty; ord.flash = true; S.dirty.orders = S.dirty.ladder = true; }
+        if (S.last && S.last.id === id) { S.last.price = price; S.last.open = qty; showStatus(); }
         log('ack', `#${id} replaced → ${fmtQty(qty)} @ ${fmtPx(price)}`);
         break;
       }
@@ -238,7 +248,9 @@
     const tag = S.nextTag++;
     putNewOrder(new DataView(buf), 0, side, type, tif, price, qty, tag);
     S.pending.set(tag, performance.now());
-    send(buf);
+    if (!send(buf)) { S.pending.delete(tag); setStatus('error', 'Not connected, so the order was not sent.'); return; }
+    S.last = { tag, id: 0, side, type, tif, price, open: qty, filled: 0, value: 0, state: 'sent', reason: 0 };
+    showStatus();
   }
 
   function sendCancels(ids) {
@@ -301,17 +313,45 @@
   const form = $('order-form');
   const fPrice = $('f-price'), fQty = $('f-qty'), fType = $('f-type'), fTif = $('f-tif');
 
+  // What happened to the last order, right under the button that sent it.
+  function setStatus(kind, text) {
+    const el = $('order-status');
+    el.dataset.kind = kind;
+    el.textContent = text;
+  }
+  function showStatus() {
+    const l = S.last;
+    const what = `${l.side === 0 ? 'Buy' : 'Sell'}${l.id ? ` #${l.id}` : ''}`;
+    const fills = l.filled ? `${fmtQty(l.filled)} filled at ${(l.value / l.filled / S.scale).toFixed(S.decimals)}${l.value % l.filled ? ' average' : ''}` : '';
+    if (l.state === 'sent') setStatus('idle', `${what}: sending…`);
+    else if (l.state === 'filled') setStatus('filled', `✓ ${what}: all ${fills}.`);
+    else if (l.state === 'open') setStatus('open', `${what}: ${fills ? `${fills}, ` : ''}${fmtQty(l.open)} waiting at ${fmtPx(l.price)}. Amend or cancel it under My open orders.`);
+    else if (l.reason === 0) setStatus('warn', `${what}: cancelled${fills ? ` after ${fills}` : ''}.`);
+    else if (l.reason === 2) setStatus('warn', `${what}: not placed. FOK needs the full quantity available at once.`);
+    else if (l.type === 1) setStatus('warn', `${what}: ${fills || 'nothing filled'}; not enough orders on the book for the rest.`);
+    else setStatus('warn', `${what}: ${fills || 'nothing filled'}; the rest was cancelled because IOC orders never wait.`);
+  }
+
+  // Market orders can't be GTC. Remember the limit-order choice so that going
+  // to Market and back doesn't leave limit orders on IOC.
+  let limitTif = fTif.value;
+  function setType(type) {
+    fType.value = type;
+    fTif.value = type === '1' && limitTif === '0' ? '1' : limitTif;
+    updateForm();
+  }
+
   function updateForm() {
     const market = fType.value === '1';
     fPrice.disabled = market;
     $('price-label').style.opacity = market ? 0.45 : 1;
-    if (market && fTif.value === '0') fTif.value = '1';
     fTif.querySelector('option[value="0"]').disabled = market;
     const qty = parseInt(fQty.value, 10);
     const px = market ? 'MKT' : (fPrice.value ? Number(fPrice.value).toFixed(S.decimals) : '…');
     const sub = $('submit');
     sub.className = `submit ${S.side === 0 ? 'buy' : 'sell'}`;
-    sub.textContent = `${S.side === 0 ? 'Buy' : 'Sell'} ${Number.isFinite(qty) ? fmtQty(qty) : '…'} @ ${px}`;
+    const tif = !market && fTif.value !== '0' ? ` ${TIF[Number(fTif.value)]}` : '';
+    sub.textContent = `${S.side === 0 ? 'Buy' : 'Sell'} ${Number.isFinite(qty) ? fmtQty(qty) : '…'} @ ${px}${tif}`;
   }
 
   document.querySelectorAll('.side').forEach((btn) => btn.addEventListener('click', () => {
@@ -323,7 +363,9 @@
     });
     updateForm();
   }));
-  [fPrice, fQty, fType, fTif].forEach((el) => el.addEventListener('input', updateForm));
+  [fPrice, fQty].forEach((el) => el.addEventListener('input', updateForm));
+  fType.addEventListener('input', () => setType(fType.value));
+  fTif.addEventListener('input', () => { limitTif = fTif.value; updateForm(); });
   document.querySelectorAll('[data-fill]').forEach((btn) => btn.addEventListener('click', () => {
     const b = bestBid(), a = bestAsk();
     const v = { bid: b, ask: a, mid: b && a ? Math.round((a + b) / 2) : (b || a) }[btn.dataset.fill];
@@ -338,11 +380,11 @@
     ev.preventDefault();
     const type = Number(fType.value), tif = Number(fTif.value);
     const qty = Number(fQty.value);
-    if (!Number.isInteger(qty) || qty <= 0 || qty > 0xFFFFFFFF) { log('reject', 'Quantity must be a positive whole number.'); return; }
+    if (!Number.isInteger(qty) || qty <= 0 || qty > 0xFFFFFFFF) { setStatus('error', 'Quantity must be a whole number above zero.'); fQty.focus(); return; }
     let price = 0;
     if (type === 0) {
       const v = parseFloat(fPrice.value);
-      if (!Number.isFinite(v)) { log('reject', 'Enter a limit price.'); fPrice.focus(); return; }
+      if (!Number.isFinite(v)) { setStatus('error', 'Enter a price, or click one in the order book.'); fPrice.focus(); return; }
       price = Math.round(v * S.scale);
     }
     sendNewOrder(S.side, type, tif, price, qty);
@@ -353,12 +395,20 @@
   // ---------------------------------------------------------------- ladder
   function buildLadder(container) {
     const rows = [];
-    for (let i = 0; i < LADDER_DEPTH; i++) {
+    for (let i = 0; i < LADDER_MAX; i++) {
       const row = document.createElement('div');
       row.className = 'lrow empty';
       row.innerHTML = '<div class="bar"></div><span class="px"></span><span class="sz"></span><span class="ct"></span><span class="mine"></span>';
+      // Use the price that was under the cursor when the button went down: the
+      // book may shift this row to another price before the click completes.
+      let pressed = '';
+      row.addEventListener('pointerdown', () => { pressed = row.dataset.price; });
       row.addEventListener('click', () => {
-        if (row.dataset.price) { fPrice.value = fmtPx(Number(row.dataset.price)); fType.value = '0'; updateForm(); fQty.focus(); }
+        if (!pressed) return;
+        fPrice.value = fmtPx(Number(pressed));
+        setType('0');
+        fQty.focus({ preventScroll: true });
+        fQty.select();
       });
       container.appendChild(row);
       rows.push({ row, bar: row.children[0], px: row.children[1], sz: row.children[2], ct: row.children[3], mine: row.children[4] });
@@ -368,9 +418,22 @@
   const askRows = buildLadder($('asks'));
   const bidRows = buildLadder($('bids'));
 
+  // Show as many levels as fit, so both sides of the book are visible at once.
+  let depth = LADDER_MAX;
+  function fitLadder() {
+    const top = $('asks').getBoundingClientRect().top + window.scrollY;
+    const rowHeight = 24, spreadRow = 50, margin = 16;
+    const fits = Math.floor((window.innerHeight - top - spreadRow - margin) / 2 / rowHeight);
+    depth = Math.max(LADDER_MIN, Math.min(LADDER_MAX, fits));
+    for (const rows of [askRows, bidRows]) rows.forEach((r, i) => { r.row.hidden = i >= depth; });
+    S.dirty.ladder = true;
+  }
+  window.addEventListener('resize', fitLadder);
+  new ResizeObserver(fitLadder).observe(document.querySelector('.topbar'));  // its height moves the ladder
+
   function renderLadder() {
-    const asks = [...S.asks.keys()].sort((a, b) => a - b).slice(0, LADDER_DEPTH);
-    const bids = [...S.bids.keys()].sort((a, b) => b - a).slice(0, LADDER_DEPTH);
+    const asks = [...S.asks.keys()].sort((a, b) => a - b).slice(0, depth);
+    const bids = [...S.bids.keys()].sort((a, b) => b - a).slice(0, depth);
     let max = 1;
     for (const p of asks) max = Math.max(max, S.asks.get(p).qty);
     for (const p of bids) max = Math.max(max, S.bids.get(p).qty);
@@ -394,7 +457,6 @@
       const key = `${side}:${price}`;
       const my = mine.get(key) || 0;
       r.row.className = `lrow${my ? ' has-mine' : ''}`;
-      if (S.changed.has(key)) { void r.row.offsetWidth; r.row.classList.add('flash'); }
       r.row.dataset.price = price;
       r.px.textContent = fmtPx(price);
       r.sz.textContent = fmtQty(lvl.qty);
@@ -404,16 +466,14 @@
       r.row.title = `${side ? 'Ask' : 'Bid'} ${fmtPx(price)}: ${fmtQty(lvl.qty)} across ${lvl.count} order(s)${my ? ` · yours ${fmtQty(my)}` : ''}`;
     };
     // Asks: farthest at the top, best ask adjacent to the spread row.
-    for (let i = 0; i < LADDER_DEPTH; i++) {
-      const p = asks[LADDER_DEPTH - 1 - i];
+    for (let i = 0; i < depth; i++) {
+      const p = asks[depth - 1 - i];
       paint(askRows[i], 1, p, p === undefined ? null : S.asks.get(p));
     }
-    for (let i = 0; i < LADDER_DEPTH; i++) {
+    for (let i = 0; i < depth; i++) {
       const p = bids[i];
       paint(bidRows[i], 0, p, p === undefined ? null : S.bids.get(p));
     }
-    S.changed.clear();
-
     const b = bids[0], a = asks[0];
     $('spread-text').textContent = b !== undefined && a !== undefined
       ? `spread ${fmtPx(a - b)} (${a - b} tick${a - b === 1 ? '' : 's'})` : 'one-sided book';
@@ -436,19 +496,17 @@
   }
 
   // ------------------------------------------------------------------ tape
-  let lastTapeId = 0;
   function renderTape() {
     const rows = [];
     const n = Math.min(80, S.trades.length);
     for (let i = S.trades.length - 1; i >= S.trades.length - n; i--) {
       const t = S.trades[i];
       const side = t.side === 0 ? 'buy' : 'sell';
-      rows.push(`<div class="trow${t.id > lastTapeId ? ' new' : ''}"><span class="time">${fmtTime(t.ts)}</span>` +
+      rows.push(`<div class="trow"><span class="time">${fmtTime(t.ts)}</span>` +
         `<span>${fmtPx(t.price)}</span><span>${fmtQty(t.qty)}</span>` +
         `<span><span class="side-label ${side}">${SIDE[t.side]}</span></span></div>`);
     }
     $('tape').innerHTML = rows.join('');
-    if (S.trades.length) lastTapeId = S.trades[S.trades.length - 1].id;
   }
 
   // ---------------------------------------------------------------- orders
@@ -522,7 +580,7 @@
     surface: css.getPropertyValue('--surface-1').trim(),
     label: css.getPropertyValue('--surface-3').trim(),
   };
-  let hoverX = null;
+  let hoverX = null, hoverMoved = false;
   let geom = null;
 
   function resizeCanvas() {
@@ -635,16 +693,28 @@
     }
   }
 
-  canvas.addEventListener('pointermove', (e) => { hoverX = e.offsetX; S.dirty.chart = true; });
-  canvas.addEventListener('pointerleave', () => { hoverX = null; S.dirty.chart = true; });
+  canvas.addEventListener('pointermove', (e) => { hoverX = e.offsetX; S.dirty.chart = hoverMoved = true; });
+  canvas.addEventListener('pointerleave', () => { hoverX = null; S.dirty.chart = hoverMoved = true; });
 
   // ------------------------------------------------------------ main loop
-  function frame() {
-    if (S.dirty.ladder) { S.dirty.ladder = false; renderLadder(); }
-    if (S.dirty.kpi) { S.dirty.kpi = false; renderKpis(); }
-    if (S.dirty.tape) { S.dirty.tape = false; renderTape(); }
+  // Market data is drawn at most 10 times a second: faster is unreadable and
+  // keeps the page busier than it needs to be.
+  // Your own orders and the chart cursor are drawn straight away.
+  const MARKET_PAINT_MS = 100;
+  let lastMarketPaint = 0;
+  function frame(now) {
     if (S.dirty.orders) { S.dirty.orders = false; renderOrders(); }
-    if (S.dirty.chart) { S.dirty.chart = false; renderChart(); }
+    if (now - lastMarketPaint >= MARKET_PAINT_MS) {
+      lastMarketPaint = now;
+      if (S.dirty.ladder) { S.dirty.ladder = false; renderLadder(); }
+      if (S.dirty.kpi) { S.dirty.kpi = false; renderKpis(); }
+      if (S.dirty.tape) { S.dirty.tape = false; renderTape(); }
+      if (S.dirty.chart) { S.dirty.chart = false; renderChart(); }
+    } else if (hoverMoved) {
+      S.dirty.chart = false;
+      renderChart();
+    }
+    hoverMoved = false;
     requestAnimationFrame(frame);
   }
 
@@ -656,7 +726,8 @@
   }, 1000);
   setInterval(() => { S.dirty.chart = true; }, 500);  // slide the time window
 
-  updateForm();
+  setType(fType.value);
+  fitLadder();
   renderOrders();
   connect();
   requestAnimationFrame(frame);

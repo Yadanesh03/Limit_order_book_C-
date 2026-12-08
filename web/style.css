@@ -61,6 +61,11 @@ kbd { font: 11px var(--mono); background: var(--surface-3); border-radius: 3px; 
 .kpis div { min-width: 70px; }
 .kpis dt { color: var(--text-muted); font-size: 11px; }
 .kpis dd { margin: 0; font: 600 14px var(--mono); font-variant-numeric: tabular-nums; }
+/* Reserve room for the widest usual value, so changing digits never re-wrap the header. */
+#k-lat { min-width: 19ch; }
+#k-rtt { min-width: 9ch; }
+#k-ops { min-width: 7ch; }
+#k-feed { min-width: 23ch; }
 
 /* ------------------------------------------------------------------ grid */
 .grid {
@@ -119,6 +124,13 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .submit.buy { background: var(--buy); }
 .submit.sell { background: var(--sell); }
 .submit:hover { filter: brightness(1.1); }
+.order-status { margin: 0; padding: 7px 9px; min-height: 48px; border-radius: 6px; background: var(--surface-2);
+                border-left: 3px solid var(--text-muted); font-size: 12px; color: var(--text-primary); }
+.order-status[data-kind="idle"] { color: var(--text-muted); }
+.order-status[data-kind="open"] { border-left-color: var(--line); }
+.order-status[data-kind="filled"] { border-left-color: var(--good); }
+.order-status[data-kind="warn"] { border-left-color: var(--warning); }
+.order-status[data-kind="error"] { border-left-color: var(--critical); }
 .hint { margin: 0; color: var(--text-muted); font-size: 11px; }
 .stress { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .stress .with-btns button { flex: 1; padding: 6px 4px; }
@@ -130,9 +142,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .ladder-head { color: var(--text-muted); font-size: 11px; }
 .ladder { display: flex; flex-direction: column; gap: 2px; font: 13px var(--mono); font-variant-numeric: tabular-nums; }
 .lrow { position: relative; height: 22px; align-items: center; border-radius: 3px; cursor: pointer; }
-.lrow:hover { background: var(--surface-3); }
+.lrow[hidden] { display: none; }
+.lrow:hover { background: var(--surface-2); }
 .lrow > span { position: relative; z-index: 1; }
-.lrow > span:not(:first-child) { text-align: right; }
+.lrow > span:not(.px) { text-align: right; }
 .lrow .bar { position: absolute; top: 0; bottom: 0; right: 0; border-radius: 0 3px 3px 0; z-index: 0;
              transition: width .12s ease-out; }
 .asks .bar { background: var(--sell-fill); box-shadow: inset -3px 0 0 var(--sell); }
@@ -140,8 +153,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .lrow.empty { cursor: default; color: var(--text-muted); }
 .lrow.empty:hover { background: transparent; }
 .lrow .mine { color: var(--text-primary); font-weight: 600; }
-.lrow.has-mine { outline: 1px dashed #5a5a5a; outline-offset: -1px; }
-.lrow.flash { animation: flash .5s ease-out; }
+/* Levels holding your own orders: a slim marker at the left edge, in the side's colour. */
+.asks .lrow.has-mine { box-shadow: inset 3px 0 0 var(--sell); }
+.bids .lrow.has-mine { box-shadow: inset 3px 0 0 var(--buy); }
 @keyframes flash { from { background: #3a3a3a; } to { background: transparent; } }
 .spread-row {
   display: flex; justify-content: space-between; align-items: center; padding: 5px 8px; margin: 2px 0;
@@ -161,10 +175,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 }
 .tooltip .t { color: var(--text-secondary); font-size: 11px; }
 .tape { flex: 1 1 0; overflow: auto; font: 12px var(--mono); font-variant-numeric: tabular-nums; min-height: 160px; }
-.trow { display: grid; grid-template-columns: 1fr 1fr .8fr .9fr; gap: 6px; padding: 2px 4px; border-radius: 3px; }
+.trow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 2px 4px; }
+/* Inside the scrolling box, so the headings share the rows' width (scrollbar included). */
+.tape-head { position: sticky; top: 0; z-index: 1; padding-bottom: 5px; background: var(--surface-1);
+             color: var(--text-muted); font: 11px var(--sans); }
+/* Fixed width: heading, coloured squares and BUY/SELL all start at the same x. */
+.side-col, .trow .side-label { width: 58px; text-align: left; }
+.side-col { display: inline-block; }
 .trow > span:not(:first-child) { text-align: right; }
 .trow .time { color: var(--text-muted); }
-.trow.new { animation: flash .6s ease-out; }
 .side-label { display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary); }
 .side-label::before { content: ""; width: 8px; height: 8px; border-radius: 2px; }
 .side-label.buy::before { background: var(--buy); }
@@ -184,7 +203,7 @@ td button { padding: 3px 8px; font-weight: 500; }
 tr.flash td { animation: flash .6s ease-out; }
 .count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px;
          background: var(--surface-3); color: var(--text-primary); text-align: center; letter-spacing: 0; }
-.empty { color: var(--text-muted); font-size: 12px; margin: 8px 2px; }
+p.empty { color: var(--text-muted); font-size: 12px; margin: 8px 2px; }
 
 /* ----------------------------------------------------------------- log */
 .log { list-style: none; margin: 0; padding: 0; overflow: auto; max-height: 320px; font: 12px var(--mono); }
@@ -198,6 +217,6 @@ tr.flash td { animation: flash .6s ease-out; }
 .log .kind.info { color: var(--line); }
 
 @media (prefers-reduced-motion: reduce) {
-  .lrow.flash, .trow.new, tr.flash td { animation: none; }
+  tr.flash td { animation: none; }
   .lrow .bar { transition: none; }
 }
